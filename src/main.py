@@ -58,7 +58,7 @@ def process_image(
     manual_plot_region: tuple[float, float, float, float] | None = None,
     visualization_directory: Path | None = None,
     ground_truth: dict[str, Any] | None = None,
-    crop_padding_fraction: float = 0.12,
+    crop_padding_fraction: float = 0.04,
     prompt_mode: str = "task-specific",
     axis_crop_directory: Path | None = None,
     vlm_extractor: VLMExtractor | None = None,
@@ -781,7 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--crop-padding",
         type=float,
-        default=0.12,
+        default=0.04,
         help="Crop context as a fraction of detected chart width and height.",
     )
     parser.add_argument(
@@ -802,10 +802,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Accepted for compatibility; Qwen is now the only recognizer.",
     )
-    parser.add_argument("--ollama-model", default="qwen3.5:9b")
+    parser.add_argument("--ollama-model", default="qwen3.5-9b-q6")
     parser.add_argument(
         "--ollama-url",
-        default="https://aisandbox.mpslimited.com/ollama",
+        default="http://192.168.60.69:8080/v1/chat/completions",
+        help="OpenAI-compatible chat completions endpoint.",
     )
     parser.add_argument(
         "--prompt-mode",

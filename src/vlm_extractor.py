@@ -1,4 +1,4 @@
-"""Ollama chat API client for Qwen vision-based chart tick extraction."""
+"""OpenAI-compatible chat API client for Qwen vision-based chart tick extraction."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ _MAX_RETRY_NUM_PREDICT = 4096
 
 
 class VLMExtractor:
-    """Ollama chat API client for Qwen vision-based chart tick extraction.
+    """OpenAI-compatible chat API client for Qwen vision-based extraction.
     
     Thread-Safety Notes:
     - The underlying requests.Session is thread-safe for making concurrent requests
@@ -30,8 +30,8 @@ class VLMExtractor:
     
     def __init__(
         self,
-        model: str = "qwen3.5:9b",
-        base_url: str = "https://aisandbox.mpslimited.com/ollama",
+        model: str = "qwen3.5-9b-q6",
+        base_url: str = "http://192.168.60.69:8080/v1/chat/completions",
         temperature: float = 0.0,
         num_predict: int = 512,
         timeout: float = 180.0,
@@ -46,7 +46,7 @@ class VLMExtractor:
         if retry_backoff < 0:
             raise ValueError("Retry backoff must be non-negative")
         self.model = model
-        self.base_url = base_url.rstrip("/")
+        self.chat_completions_url = base_url.rstrip("/")
         self.temperature = temperature
         self.num_predict = num_predict
         self.timeout = timeout
@@ -127,25 +127,32 @@ class VLMExtractor:
         last_error: Exception | None = None
         for attempt in range(self.retries + 1):
             try:
-                # Use streaming=False for better connection reuse
                 response = self._session.post(
-                    f"{self.base_url}/api/chat",
+                    self.chat_completions_url,
                     json={
                         "model": self.model,
                         "stream": False,
-                        "format": "json",
-                        "think": False,
+                        "temperature": self.temperature,
+                        "max_tokens": output_token_limit,
+                        "response_format": {"type": "json_object"},
+                        "chat_template_kwargs": {"enable_thinking": False},
                         "messages": [
                             {
                                 "role": "user",
-                                "content": prompt,
-                                "images": encoded_images,
+                                "content": [
+                                    {"type": "text", "text": prompt},
+                                    *[
+                                        {
+                                            "type": "image_url",
+                                            "image_url": {
+                                                "url": f"data:image/png;base64,{image}"
+                                            },
+                                        }
+                                        for image in encoded_images
+                                    ],
+                                ],
                             }
                         ],
-                        "options": {
-                            "temperature": self.temperature,
-                            "num_predict": output_token_limit,
-                        },
                     },
                     timeout=self.timeout,
                 )
@@ -153,13 +160,21 @@ class VLMExtractor:
                 body = response.json()
                 try:
                     if not isinstance(body, dict):
-                        raise ValueError("Ollama response body must be a JSON object")
-                    message = body.get("message")
+                        raise ValueError("Chat completion response must be a JSON object")
+                    choices = body.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        raise ValueError("Chat completion response has no choices")
+                    choice = choices[0]
+                    if not isinstance(choice, dict):
+                        raise ValueError("Chat completion choice must be a JSON object")
+                    message = choice.get("message")
                     if not isinstance(message, dict):
-                        raise ValueError("Ollama response has no message object")
+                        raise ValueError("Chat completion response has no message object")
                     content = message.get("content")
                     if not isinstance(content, str):
-                        raise ValueError("Ollama response has no message.content string")
+                        raise ValueError(
+                            "Chat completion response has no message.content string"
+                        )
                     parsed = json.loads(
                         self._strip_code_fence(content),
                         parse_int=str,
@@ -218,7 +233,7 @@ class VLMExtractor:
                 # Calculate exponential backoff sleep time
                 sleep_time = self.retry_backoff * (2 ** attempt)
                 LOGGER.warning(
-                    "Ollama request failed (%d/%d): %s. Retrying in %.1f seconds...",
+                    "Chat API request failed (%d/%d): %s. Retrying in %.1f seconds...",
                     attempt + 1,
                     self.retries,
                     exc,
@@ -226,7 +241,7 @@ class VLMExtractor:
                 )
                 time.sleep(sleep_time)
         raise RuntimeError(
-            f"Ollama model {self.model!r} did not return a valid "
+            f"Model {self.model!r} did not return a valid "
             f"{result_description} JSON response "
             f"after {self.retries + 1} attempt(s): {last_error}"
         ) from last_error

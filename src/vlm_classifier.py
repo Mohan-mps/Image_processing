@@ -18,8 +18,8 @@ class VLMClassifier:
 
     def __init__(
         self,
-        model: str = "qwen3.5:9b",
-        base_url: str = "https://aisandbox.mpslimited.com/ollama",
+        model: str = "qwen3.5-9b-q6",
+        base_url: str = "http://192.168.60.69:8080/v1/chat/completions",
         temperature: float = 0.0,
         num_predict: int = 512,
         timeout: float = 180.0,
