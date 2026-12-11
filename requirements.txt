@@ -3,6 +3,7 @@ opencv-python>=4.8
 paddlepaddle>=3.0,<4
 paddleocr>=3.0,<4
 Pillow>=9.0
+openpyxl>=3.1,<4
 ultralytics>=8.2,<9
 requests>=2.31
 PyYAML>=6.0

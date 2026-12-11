@@ -237,6 +237,10 @@ def _intersection_over_smaller(
     return intersection / smaller_area if smaller_area else 0.0
 
 
+def _normalized_region_text(text: str) -> str:
+    return "".join(character.casefold() for character in text if character.isalnum())
+
+
 def _enhance_contrast(gray: np.ndarray) -> np.ndarray:
     """Apply CLAHE to a uint8 grayscale image to boost local contrast.
 
@@ -531,9 +535,9 @@ def detect_text_regions(
                     ))
                     >= 0.95
                     or (
-                        re.sub(r"\s+", " ", existing.text).casefold()
-                        == re.sub(r"\s+", " ", region.text).casefold()
-                        and overlap >= 0.8
+                        _normalized_region_text(existing.text)
+                        == _normalized_region_text(region.text)
+                        and overlap >= 0.65
                     )
                 )
             ),
