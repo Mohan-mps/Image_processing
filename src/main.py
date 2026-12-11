@@ -15,6 +15,8 @@ import cv2
 from .axis_preprocessor import AxisPreprocessor
 from .chart_cropper import padded_box, save_chart_crop
 from .chart_detector import ChartDetector
+from .chartxtract_ocr_opencv import TextReader as ChartXtractTextReader
+from .chartxtract_ocr_opencv import process_one as process_chartxtract_ocr
 from .image_classifier import ImageClassifier
 from .image_utils import crop_from_bounds, image_metadata_dpi
 from .non_chart_config import NonChartPipelineConfig, load_non_chart_config
@@ -146,7 +148,9 @@ def process_image(
     import os
     cpu_count = os.cpu_count() or 1
     max_workers = min(4, cpu_count, len(detections)) if len(detections) > 1 else 1
-    
+    max_workers = int(os.environ.get("CHARTXTRACT_WORKERS", "4"))
+    max_workers = max(1, min(max_workers, cpu_count, max(1, len(detections))))
+    failed_chart_ids: list[int] = []
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {}
         for chart_id, box in enumerate(detections, start=1):
@@ -192,15 +196,22 @@ def process_image(
                 
             except Exception as exc:
                 LOGGER.error("Chart %d processing failed: %s", chart_id, exc, exc_info=True)
-                raise
-    
+                failed_chart_ids.append(chart_id)
+                continue
     # Sort chart_results by chart_id to maintain order
     chart_results.sort(key=lambda c: c["chart_id"])
 
     output_directory.mkdir(parents=True, exist_ok=True)
     output_path = output_directory / f"{image_path.stem}.json"
+    if failed_chart_ids and not chart_results and not rejected_non_graphs:
+        raise RuntimeError(
+            f"All {len(failed_chart_ids)} detected chart(s) failed; see the errors above"
+        )
+    # Charts that crashed are neither accepted nor rejected, so leave them out of the count.
     image_classification = ImageClassifier().classify(
-        len(detections), len(chart_results), rejected_non_graphs
+        len(chart_results) + rejected_non_graphs,
+        len(chart_results),
+        rejected_non_graphs,
     )
     image_classification_payload = image_classification.as_dict()
     payload: dict[str, Any] = {
@@ -216,6 +227,7 @@ def process_image(
         "measurement_method": "opencv_original_pixel_coordinates",
         "image_classification": image_classification_payload,
         "charts": chart_results,
+        "failed_chart_ids": sorted(failed_chart_ids),
     }
     is_chart = image_classification.label == "chart"
     # Add image_type for backward compatibility with tests
@@ -801,6 +813,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Resolution used for non-chart pixel-to-point conversion (default: 96).",
     )
     parser.add_argument(
+        "--chartxtract-output",
+        type=Path,
+        default=None,
+        help="ChartXtract OCR output directory (default: <output>/chartxtract_ocr).",
+    )
+    parser.add_argument(
+        "--ignore-roman-words",
+        action="store_true",
+        help="Ignore OCR words made only of I, V, X, L, C, D, and M.",
+    )
+    parser.add_argument(
         "--crop-padding",
         type=float,
         default=0.02,
@@ -929,6 +952,21 @@ def main() -> None:
         retries=args.ollama_retries,
         retry_backoff=args.ollama_retry_backoff,
     )
+    chartxtract_output = (
+        args.chartxtract_output
+        if args.chartxtract_output is not None
+        else args.output / "chartxtract_ocr"
+    )
+    chartxtract_output.mkdir(parents=True, exist_ok=True)
+    try:
+        chartxtract_reader = ChartXtractTextReader()
+    except Exception as error:
+        chartxtract_reader = None
+        LOGGER.error(
+            "ChartXtract OCR could not initialize; it will be skipped: %s",
+            error,
+            exc_info=True,
+        )
     
     try:
         run_setup_seconds = time.perf_counter() - setup_started
@@ -936,29 +974,50 @@ def main() -> None:
         # Removed: processing_times.csv tracking and writing
         for image_path in image_paths:
             ground_truth = _read_ground_truth(args.ground_truth, image_path.name)
-            output_path = process_image(
-                image_path,
-                detector,
-                args.crops,
-                args.output,
-                tuple(args.plot_region) if args.plot_region else None,
-                args.output / "visualizations",
-                ground_truth,
-                args.crop_padding,
-                args.prompt_mode,
-                args.axis_crops,
-                vlm_extractor,
-                prompt_manager,
-                None,  # timings parameter removed
-                None,  # non_chart_image_directory removed
-                non_chart_detector,
-                args.non_chart_categories,
-                args.non_chart_crops or non_chart_config.crop_directory,
-                None,  # non_chart_visualization_directory removed
-                args.non_chart_prompts or non_chart_config.prompts_directory,
-                non_chart_config,
-                dpi=args.dpi,
-            )
+            try:
+                output_path = process_image(
+                    image_path,
+                    detector,
+                    args.crops,
+                    args.output,
+                    tuple(args.plot_region) if args.plot_region else None,
+                    args.output / "visualizations",
+                    ground_truth,
+                    args.crop_padding,
+                    args.prompt_mode,
+                    args.axis_crops,
+                    vlm_extractor,
+                    prompt_manager,
+                    None,  # timings parameter removed
+                    None,  # non_chart_image_directory removed
+                    non_chart_detector,
+                    args.non_chart_categories,
+                    args.non_chart_crops or non_chart_config.crop_directory,
+                    None,  # non_chart_visualization_directory removed
+                    args.non_chart_prompts or non_chart_config.prompts_directory,
+                    non_chart_config,
+                    dpi=args.dpi,
+                )
+            except Exception as error:
+                LOGGER.error("Skipping %s: %s", image_path.name, error, exc_info=True)
+                continue
+            if chartxtract_reader is not None:
+                chartxtract_dpi = image_metadata_dpi(image_path) or args.dpi
+                try:
+                    process_chartxtract_ocr(
+                        image_path,
+                        chartxtract_output,
+                        chartxtract_dpi,
+                        chartxtract_reader,
+                        args.ignore_roman_words,
+                    )
+                except Exception as error:
+                    LOGGER.error(
+                        "ChartXtract OCR failed for %s: %s",
+                        image_path.name,
+                        error,
+                        exc_info=True,
+                    )
             # Removed: timing_rows append and CSV writing
             image_results.append(json.loads(output_path.read_text(encoding="utf-8")))
         # Removed: logging for processing_times.csv
