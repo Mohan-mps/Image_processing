@@ -25,6 +25,8 @@ from .object_measurement import (
     HEIGHT_ADJUSTMENT_PX,
     POINTS_PER_INCH,
     measure_text_regions,
+    measurement_result_from_records,
+    save_typographic_measurement_outputs,
     save_text_measurement_visualizations,
 )
 from .plot_area_detector import PlotAreaDetector
@@ -58,7 +60,7 @@ def process_image(
     manual_plot_region: tuple[float, float, float, float] | None = None,
     visualization_directory: Path | None = None,
     ground_truth: dict[str, Any] | None = None,
-    crop_padding_fraction: float = 0.04,
+    crop_padding_fraction: float = 0.02,
     prompt_mode: str = "task-specific",
     axis_crop_directory: Path | None = None,
     vlm_extractor: VLMExtractor | None = None,
@@ -370,6 +372,26 @@ def process_image(
         "reported measurements are OCR-identified text regions only."
     ]
     payload["measurement_visualization"] = str(visualization_path.resolve())
+    typographic_result = measurement_result_from_records(
+        image_path,
+        measurement_records,
+        original_width=width,
+        original_height=height,
+        image_channels=image_channels,
+        image_format=image_format,
+        dpi=dpi,
+    )
+    typographic_json_path, typographic_visualization_path = (
+        save_typographic_measurement_outputs(
+            image_path,
+            typographic_result,
+            output_directory / "typographic_rules",
+        )
+    )
+    payload["typographic_output_json"] = str(typographic_json_path.resolve())
+    payload["typographic_visualization"] = str(
+        typographic_visualization_path.resolve()
+    )
     stage_started = time.perf_counter()
     output_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
@@ -781,7 +803,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--crop-padding",
         type=float,
-        default=0.04,
+        default=0.02,
         help="Crop context as a fraction of detected chart width and height.",
     )
     parser.add_argument(

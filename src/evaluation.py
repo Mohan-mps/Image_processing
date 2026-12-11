@@ -251,7 +251,7 @@ def evaluate_prompt_modes(
     ollama_url: str = "http://192.168.60.69:8080/v1/chat/completions",
     model: str = "qwen3.5-9b-q6",
     device: str | None = None,
-    crop_padding: float = 0.04,
+    crop_padding: float = 0.02,
     modes: tuple[str, ...] = _ALL_MODES,
     detector: Any | None = None,
     extractor: Any | None = None,
@@ -394,7 +394,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ollama response read timeout in seconds",
     )
     parser.add_argument("--device", default=None)
-    parser.add_argument("--crop-padding", type=float, default=0.04)
+    parser.add_argument("--crop-padding", type=float, default=0.02)
     parser.add_argument("--modes", nargs="+", choices=PROMPT_MODES, default=list(_ALL_MODES))
     return parser
 

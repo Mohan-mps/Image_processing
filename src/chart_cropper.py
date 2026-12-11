@@ -14,18 +14,18 @@ from .image_utils import crop_from_bounds, padded_bounds
 def padded_box(
     image: np.ndarray,
     box: ChartBox,
-    padding_fraction: float = 0.04,
+    padding_fraction: float = 0.02,
     *,
-    left_padding_fraction: float = 0.04,
+    left_padding_fraction: float = 0.02,
 ) -> tuple[int, int, int, int]:
     """Expand a detection to preserve nearby axis labels, clamped to the image.
     
     Args:
         image: Source image
         box: Chart detection bounding box
-        padding_fraction: Symmetric padding fraction for top, right, bottom (default: 0.04)
+        padding_fraction: Symmetric padding fraction for all sides (default: 0.02)
         left_padding_fraction: Extra padding fraction for left side to capture y-axis
-            scale multipliers and labels that often extend left of the plot area (default: 0.04)
+            scale multipliers and labels that often extend left of the plot area (default: 0.02)
     
     Returns:
         Padded bounding box (x1, y1, x2, y2) clamped to image dimensions
@@ -52,7 +52,7 @@ def save_chart_crop(
     source_path: Path,
     chart_id: int,
     output_directory: Path,
-    padding_fraction: float = 0.04,
+    padding_fraction: float = 0.02,
     *,
     crop: np.ndarray | None = None,
 ) -> Path:

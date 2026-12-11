@@ -40,8 +40,8 @@ class AxisPreprocessor:
         self,
         image: np.ndarray,
         plot: PlotArea,
-        x_padding_fraction: float = 0.04,
-        y_padding_fraction: float = 0.04,
+        x_padding_fraction: float = 0.02,
+        y_padding_fraction: float = 0.02,
     ) -> AxisCrops:
         if image.ndim not in (2, 3) or image.size == 0:
             raise ValueError("Axis preprocessing requires a non-empty image")
@@ -52,42 +52,19 @@ class AxisPreprocessor:
             int(round(value))
             for value in (plot.left, plot.top, plot.right, plot.bottom)
         )
-        x_pad = max(4, round(width * x_padding_fraction))
-        y_pad = max(4, round(height * y_padding_fraction))
-        x_label_height = max(30, round(height * 0.14))
-        # The tick numbers sit above the horizontal axis line.  A pure y_pad
-        # margin (4 % of crop height, often < 30 px) can be smaller than a
-        # two-row label block (tick numbers + axis title), leaving the numbers
-        # outside the top edge of the crop. Use at least 12% of crop height
-        # upward from bottom so the number row is always
-        # captured regardless of how much space the chart data leaves above
-        # the axis line.
-        x_tick_upward = max(10, round(height * 0.12))
+        x_pad = max(2, round(width * x_padding_fraction))
+        y_pad = max(2, round(height * y_padding_fraction))
+        x_label_height = max(20, round(height * 0.12))
+        x_tick_upward = max(40, round(height * 0.10))
         x_bounds = (
             max(0, left - x_pad),
             max(0, bottom - x_tick_upward),
             min(width, right + x_pad),
             min(height, round(bottom) + x_label_height),
         )
-        # Extend right edge well past the axis line so tick labels are included.
-        # left marks the axis line itself; tick numbers sit to its left and may
-        # be only a few pixels away, so a 2 px margin is insufficient for charts
-        # with narrow left margins. Use at least 20 px or 12% of image width,
-        # capped at the image boundary.
-        y_tick_margin = max(20, round(width * 0.12))
-        # The highest Y tick label is commonly placed noticeably above the
-        # detected plot top (the top border of the plotting rectangle).  A
-        # symmetric 4% margin can therefore crop that label even when the
-        # plot boundary itself is detected correctly. Reserve at least 10%
-        # of the chart height above the plot; keep the caller-provided
-        # y_padding_fraction when it requests an even larger margin.
-        # Additionally, extend all the way to the top edge (y=0) when the plot
-        # is detected near the top, to capture axis scale multipliers like "×10⁴"
-        # that are often positioned above the axis title.
-        y_tick_top_padding = max(20, round(height * 0.10))
-        # If plot top is within the upper 30% of the image, extend to y=0
-        # to capture scale multipliers and labels that sit above the plot area
-        if top < height * 0.3:
+        y_tick_margin = max(25, round(width * 0.10))
+        y_tick_top_padding = max(40, round(height * 0.08))
+        if top < height * 0.1:
             y_top = 0
         else:
             y_top = max(0, top - max(y_pad, y_tick_top_padding))
