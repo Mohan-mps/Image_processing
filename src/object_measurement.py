@@ -7,6 +7,7 @@ a non-semantic threshold-segmentation helper.
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import re
@@ -17,6 +18,9 @@ from typing import Any, Literal
 
 import cv2
 import numpy as np
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 
 from .image_utils import map_box_to_original
 from .text_detection import TextRegion, detect_text_regions
@@ -73,6 +77,35 @@ _NUMERIC_PATH_TOKEN_RE = re.compile(
     + "]"
 )
 _NUMERIC_PATH_DASHES = frozenset("-−–—")
+
+
+# OpenCV/manual-label pipeline settings (merged from ChartXtract).
+BUILD_TAG = "merged OCR + OpenCV measurement pipeline"
+OUTPUT_DIR = Path("output")
+REVIEWED_SUBDIR = "reviewed"
+# Keep closing deliberately small: larger horizontal kernels merge nearby
+# diagonal chart labels (for example, the Transducer labels) into one box.
+DETECT_CLOSE_W = 3
+DETECT_CLOSE_H = 2
+DETECT_MIN_HEIGHT = 6
+DETECT_MAX_HEIGHT_RATIO = 0.25
+DETECT_MIN_AREA = 40
+LABEL_MATCH_PX = 5
+CROP_PAD_RATIO = 0.5
+VERTICAL_ASPECT_RATIO = 1.5
+MIN_GLYPH_HEIGHT_RATIO = 0.05
+MAX_GLYPH_HEIGHT_RATIO = 1.5
+MAX_GLYPH_WIDTH_RATIO = 2.0
+ASCENDERS = frozenset("bdfhklt")
+DESCENDERS = frozenset("gjpqy")
+FONT = "Arial"
+HEADER_FONT = Font(name=FONT, bold=True, color="FFFFFF")
+HEADER_FILL = PatternFill("solid", fgColor="1F4E78")
+INPUT_FONT = Font(name=FONT, color="0000FF")
+FORMULA_FONT = Font(name=FONT, color="000000")
+TEXT_FONT = Font(name=FONT)
+TITLE_FONT = Font(name=FONT, bold=True, size=14)
+
 
 
 def _validate_dpi(dpi: float) -> float:
@@ -5167,48 +5200,435 @@ def save_text_measurement_visualizations(
     return ocr_path, refined_path
 
 
+
+# OpenCV-only detection, manual CSV labels, Excel, and colour-preserving review
+
+def _to_uint8(image: np.ndarray) -> np.ndarray:
+    """Convert to 8-bit WITHOUT stretching contrast, so colours stay true."""
+    if image.dtype == np.uint8:
+        return image
+    if image.dtype == np.uint16:
+        return np.rint(image / 257.0).astype(np.uint8)      # 65535 / 255 = 257
+    image = image.astype(np.float32)
+    if image.max() <= 1.0:
+        image = image * 255.0
+    return np.clip(image, 0, 255).astype(np.uint8)
+
+def load_color(path: Path) -> np.ndarray:
+    """Load the image as an 8-bit, 3-channel BGR array, keeping its colours.
+
+    - 16-bit / float images are scaled to 8-bit per value (no contrast stretch).
+    - Grayscale images are expanded to 3 channels.
+    - Images with an alpha channel are composited onto a white background,
+      so transparent areas do not turn black.
+    """
+    image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+    if image is None:
+        raise OSError(f"Could not read image: {path}")
+    image = _to_uint8(image)
+
+    if image.ndim == 2:
+        return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+
+    channels = image.shape[2]
+    if channels == 4:
+        alpha = image[..., 3:4].astype(np.float32) / 255.0
+        bgr = image[..., :3].astype(np.float32)
+        blended = bgr * alpha + 255.0 * (1.0 - alpha)
+        return np.clip(blended, 0, 255).astype(np.uint8)
+    if channels == 2:  # gray + alpha
+        alpha = image[..., 1].astype(np.float32) / 255.0
+        gray = image[..., 0].astype(np.float32)
+        blended = gray * alpha + 255.0 * (1.0 - alpha)
+        return cv2.cvtColor(np.clip(blended, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    return image
+
+def load_gray(path: Path) -> np.ndarray:
+    """Gray copy used ONLY inside detection/measurement. Never saved."""
+    return cv2.cvtColor(load_color(path), cv2.COLOR_BGR2GRAY)
+
+def is_effectively_gray(bgr: np.ndarray) -> bool:
+    """True when B, G and R are identical everywhere (no real colour)."""
+    if bgr.ndim == 2:
+        return True
+    b, g, r = bgr[..., 0], bgr[..., 1], bgr[..., 2]
+    return bool(np.array_equal(b, g) and np.array_equal(g, r))
+
+def detect_opencv_text_regions(gray: np.ndarray) -> list[tuple[int, int, int, int]]:
+    """Candidate text boxes (x_min, y_min, x_max, y_max) in reading order."""
+    image_height = gray.shape[0]
+    edges = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((2, 2), np.uint8))
+    _, mask = cv2.threshold(edges, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (DETECT_CLOSE_W, DETECT_CLOSE_H))
+    joined = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+    boxes = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if h < DETECT_MIN_HEIGHT or h > DETECT_MAX_HEIGHT_RATIO * image_height:
+            continue
+        if w * h < DETECT_MIN_AREA:
+            continue
+        boxes.append((x, y, x + w, y + h))
+    boxes.sort(key=lambda b: (b[1], b[0]))
+    return boxes
+
+def is_vertical(box: tuple[int, int, int, int]) -> bool:
+    x0, y0, x1, y1 = box
+    return (y1 - y0) > VERTICAL_ASPECT_RATIO * (x1 - x0)
+
+def _ink_mask(work: np.ndarray, inner: tuple[int, int, int, int]) -> np.ndarray:
+    """Ink mask (255 = ink). The Otsu threshold is computed inside the text box only."""
+    lx0, ly0, lx1, ly1 = inner
+    region = work[ly0:ly1, lx0:lx1]
+    if region.size == 0 or int(region.min()) == int(region.max()):
+        return np.zeros(work.shape, dtype=np.uint8)
+    threshold, _ = cv2.threshold(region, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    dark_share = float(np.mean(region <= threshold))
+    mask = work <= threshold if dark_share < 0.5 else work > threshold
+    return np.where(mask, 255, 0).astype(np.uint8)
+
+def _word_box(ink: np.ndarray, inner: tuple[int, int, int, int]):
+    """Union of plausible ink blobs whose centres lie inside the text box."""
+    count, _, stats, centroids = cv2.connectedComponentsWithStats(
+        ink, connectivity=8, ltype=cv2.CV_32S)
+    lx0, ly0, lx1, ly1 = inner
+    band = ly1 - ly0
+    height, width = ink.shape
+    left = top = right = bottom = None
+    for label in range(1, count):
+        cx, cy = centroids[label]
+        if not (lx0 <= cx < lx1 and ly0 <= cy < ly1):
+            continue
+        x, y, w, h, _ = (int(v) for v in stats[label])
+        if x == 0 or y == 0 or x + w >= width or y + h >= height:
+            continue  # touches the crop edge: a border or neighbouring line
+        if h < MIN_GLYPH_HEIGHT_RATIO * band or h > MAX_GLYPH_HEIGHT_RATIO * band:
+            continue
+        if w > MAX_GLYPH_WIDTH_RATIO * band:
+            continue
+        left = x if left is None else min(left, x)
+        top = y if top is None else min(top, y)
+        right = x + w if right is None else max(right, x + w)
+        bottom = y + h if bottom is None else max(bottom, y + h)
+    if left is None:
+        return None
+    return left, top, right, bottom
+
+def refine_box(gray: np.ndarray, detected: tuple[int, int, int, int]):
+    """Shrink a detected box to its ink. Returns (box in original pixels, refined?)."""
+    x0, y0, x1, y1 = detected
+    full_h, full_w = gray.shape
+    pad = max(1, round(CROP_PAD_RATIO * min(x1 - x0, y1 - y0)))
+    px0, py0 = max(0, x0 - pad), max(0, y0 - pad)
+    px1, py1 = min(full_w, x1 + pad), min(full_h, y1 + pad)
+    crop = gray[py0:py1, px0:px1]
+
+    vertical = is_vertical(detected)
+    if vertical:
+        work = np.ascontiguousarray(crop.T)
+        inner = (y0 - py0, x0 - px0, y1 - py0, x1 - px0)
+    else:
+        work = crop
+        inner = (x0 - px0, y0 - py0, x1 - px0, y1 - py0)
+
+    box = _word_box(_ink_mask(work, inner), inner)
+    if box is None:
+        return detected, False
+    bx0, by0, bx1, by1 = box
+    if vertical:  # undo the transpose
+        return (px0 + by0, py0 + bx0, px0 + by1, py0 + bx1), True
+    return (px0 + bx0, py0 + by0, px0 + bx1, py0 + by1), True
+
+def write_label_template(regions: list[dict[str, Any]], path: Path) -> None:
+    with open(path, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["object_id", "x", "y", "width", "height", "text"])
+        for region in regions:
+            writer.writerow([region["object_id"], region["x"], region["y"],
+                             region["width"], region["height"], ""])
+
+def read_labels(path: Path) -> list[dict[str, str]]:
+    with open(path, newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+def attach_labels(regions: list[dict[str, Any]], rows: list[dict[str, str]]) -> None:
+    """Give each region the text from the nearest label row (within LABEL_MATCH_PX)."""
+    for region in regions:
+        region["text"] = ""
+        best_text, best_distance = "", None
+        for row in rows:
+            text = (row.get("text") or "").strip()
+            if not text or not row.get("x") or not row.get("y"):
+                continue
+            distance = max(abs(int(row["x"]) - region["x"]),
+                           abs(int(row["y"]) - region["y"]))
+            if distance <= LABEL_MATCH_PX and (best_distance is None or distance < best_distance):
+                best_text, best_distance = text, distance
+        region["text"] = best_text
+
+def _char_class(char: str) -> str:
+    if char.isupper() or char.isdigit():
+        return "capital"
+    if char in ASCENDERS:
+        return "ascender"
+    if char in DESCENDERS:
+        return "descender"
+    if char.islower():
+        return "x_height"
+    return "other"
+
+def select_height_character(text: str) -> tuple[str | None, str]:
+    """Character that represents the word, and the rule that picked it.
+
+    The reported height is the whole word's ink height. This choice is recorded
+    for reference so you can see which letter the rules would treat as typical.
+    """
+    chars = [c for c in text if not c.isspace()]
+    if not chars:
+        return None, "no_text"
+    classes = [_char_class(c) for c in chars]
+    if classes[0] == "capital":
+        return chars[0], "rule_1_capital_start"
+    for index, cls in enumerate(classes):
+        if index > 0 and cls == "capital":
+            return chars[index], "rule_1b_capital_in_middle"
+    for index, cls in enumerate(classes):
+        if cls in ("ascender", "descender"):
+            return chars[index], "rule_2_4_first_ascender_or_descender"
+    for index, cls in enumerate(classes):
+        if cls == "x_height":
+            return chars[index], "rule_5_x_height_only"
+    return chars[0], "rule_6_fallback_first_character"
+
+def _pt(pixels: int, dpi: float) -> float:
+    return round(pixels * POINTS_PER_INCH / dpi, 4)
+
+def run_pipeline(image_path: Path, dpi: float, label_rows: list[dict[str, str]]) -> dict[str, Any]:
+    gray = load_gray(image_path)                       # gray copy for detection only
+    image_height, image_width = gray.shape
+    boxes = detect_opencv_text_regions(gray)                  # step 2
+
+    regions: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for detected in boxes:
+        refined, refine_applied = refine_box(gray, detected)   # step 4
+        rx0, ry0, rx1, ry1 = refined
+        width, height = rx1 - rx0, ry1 - ry0
+        if width < 1 or height < 1:
+            skipped.append({"reason": "empty_after_refinement", "detected_box": detected})
+            continue
+
+        vertical = is_vertical(detected)
+        text_height_px = width if vertical else height  # across the reading direction
+        regions.append({                                # step 5
+            "object_id": len(regions) + 1,
+            "orientation": "vertical" if vertical else "horizontal",
+            "x": rx0,
+            "y": ry0,
+            "width": width,
+            "height": height,
+            "text_height_px": text_height_px,
+            "text_height_pt": _pt(text_height_px, dpi),
+            "width_pt": _pt(width, dpi),
+            "height_pt": _pt(height, dpi),
+            "x_pt": _pt(rx0, dpi),
+            "y_pt": _pt(ry0, dpi),
+            "refine_applied": refine_applied,
+            "detected_box": {"x_min": detected[0], "y_min": detected[1],
+                             "x_max": detected[2], "y_max": detected[3]},
+            "refined_box": {"x_min": rx0, "y_min": ry0, "x_max": rx1, "y_max": ry1},
+        })
+
+    attach_labels(regions, label_rows)                 # step 3
+    for region in regions:
+        selected, rule = select_height_character(region["text"])
+        region["selected_character"] = selected
+        region["selection_rule"] = rule
+
+    return {
+        "source_image": image_path.name,
+        "original_width": int(image_width),
+        "original_height": int(image_height),
+        "dpi": dpi,
+        "points_per_inch": POINTS_PER_INCH,
+        "detection_engine": "opencv",
+        "text_source": "labels_csv",
+        "refinement_engine": "opencv",
+        "regions": regions,
+        "skipped": skipped,
+    }
+
+def _box_text(box: dict[str, int]) -> str:
+    return f"({box['x_min']}, {box['y_min']}) to ({box['x_max']}, {box['y_max']})"
+
+def write_excel(result: dict[str, Any], destination: Path) -> Path:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Text measurements"
+
+    ws["A1"] = "Text measurements (pixels in original image)"
+    ws["A1"].font = TITLE_FONT
+    ws["A2"] = "Source image"
+    ws["A2"].font = TEXT_FONT
+    ws["B2"] = result["source_image"]
+    ws["B2"].font = INPUT_FONT
+    ws["A3"] = "DPI (used for point conversion)"
+    ws["A3"].font = TEXT_FONT
+    ws["B3"] = result["dpi"]
+    ws["B3"].font = INPUT_FONT
+
+    headers = ["ID", "Text", "X (px)", "Y (px)", "Width (px)", "Height (px)",
+               "Text height (px)", "Text height (pt)", "Orientation",
+               "Selected character", "Selection rule", "Detected box", "Refined box"]
+    header_row = 5
+    for col, name in enumerate(headers, 1):
+        cell = ws.cell(row=header_row, column=col, value=name)
+        cell.font = HEADER_FONT
+        cell.fill = HEADER_FILL
+        cell.alignment = Alignment(wrap_text=True, vertical="center")
+    ws.row_dimensions[header_row].height = 32
+
+    for index, region in enumerate(result["regions"]):
+        r = header_row + 1 + index
+        values = [
+            region["object_id"], region["text"],
+            region["x"], region["y"], region["width"], region["height"],
+            region["text_height_px"],
+            f"=G{r}*72/$B$3",                       # live formula: px to pt
+            region["orientation"], region["selected_character"],
+            region["selection_rule"],
+            _box_text(region["detected_box"]), _box_text(region["refined_box"]),
+        ]
+        for col, value in enumerate(values, 1):
+            cell = ws.cell(row=r, column=col, value=value)
+            cell.font = FORMULA_FONT if col == 8 else INPUT_FONT
+        ws.cell(row=r, column=8).number_format = "0.00"
+
+    widths = [6, 26, 9, 9, 11, 11, 14, 14, 12, 12, 30, 26, 26]
+    for index, width in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(index)].width = width
+    ws.freeze_panes = "C6"
+
+    skip_ws = wb.create_sheet("Skipped")
+    for col, name in enumerate(["Reason", "Detected box"], 1):
+        cell = skip_ws.cell(row=1, column=col, value=name)
+        cell.font = HEADER_FONT
+        cell.fill = HEADER_FILL
+    for index, item in enumerate(result["skipped"], 2):
+        skip_ws.cell(row=index, column=1, value=item["reason"]).font = INPUT_FONT
+        d = item["detected_box"]
+        skip_ws.cell(row=index, column=2,
+                     value=f"({d[0]}, {d[1]}) to ({d[2]}, {d[3]})").font = INPUT_FONT
+    for index, width in enumerate([24, 30], 1):
+        skip_ws.column_dimensions[get_column_letter(index)].width = width
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(destination)
+    return destination
+
+def save_reviewed(image_path: Path, result: dict[str, Any], destination: Path) -> Path:
+    annotated = load_color(image_path)        # colour BGR, never gray
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    for region in result["regions"]:
+        b = region["refined_box"]
+        cv2.rectangle(annotated, (b["x_min"], b["y_min"]),
+                      (b["x_max"] - 1, b["y_max"] - 1), (0, 200, 0), 1)
+        name = region["text"] or f"#{region['object_id']}"
+        label = f"{name} {region['text_height_px']}px"
+        (tw, th), base = cv2.getTextSize(label, font, 0.35, 1)
+        ty = b["y_min"] - 3 if b["y_min"] - 3 - th >= 0 else b["y_max"] + th + 3
+        cv2.rectangle(annotated, (b["x_min"], ty - th - 2),
+                      (min(b["x_min"] + tw, annotated.shape[1] - 1), ty + base), (0, 0, 0), -1)
+        cv2.putText(annotated, label, (b["x_min"], ty), font, 0.35,
+                    (0, 255, 255), 1, cv2.LINE_AA)
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if not cv2.imwrite(str(destination), annotated):
+        raise OSError(f"Could not save reviewed image: {destination}")
+    return destination
+
+def report_colour(image_path: Path, reviewed_path: Path) -> None:
+    """Print whether the input and the saved reviewed image are colour or gray."""
+    source = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
+    saved = cv2.imread(str(reviewed_path), cv2.IMREAD_UNCHANGED)
+    src_channels = 1 if source.ndim == 2 else source.shape[2]
+    out_channels = 1 if saved.ndim == 2 else saved.shape[2]
+    src_gray = is_effectively_gray(load_color(image_path))
+    print(f"Colour check: input channels={src_channels}, "
+          f"input has colour={'NO (input itself is gray)' if src_gray else 'YES'}")
+    print(f"Colour check: reviewed channels={out_channels}")
+    if src_gray:
+        print("NOTE: the input image has no colour (R=G=B everywhere), "
+              "so the reviewed copy can only be gray plus the coloured boxes.")
+
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Measure OCR-detected text and numbers in original image pixels."
+        description="Measure image text using OCR or OpenCV with manual CSV labels."
     )
     parser.add_argument("image", type=Path, help="Original source image")
-    parser.add_argument("--output", type=Path, help="Write JSON to this path")
     parser.add_argument(
-        "--visualization", type=Path, help="Save a side-by-side annotation image"
+        "--engine", choices=("ocr", "opencv"), default="ocr",
+        help="OCR recognition or OpenCV detection with manually supplied CSV labels",
     )
-    parser.add_argument(
-        "--dpi",
-        type=float,
-        default=DEFAULT_DPI,
-        help=(
-            "Resolution used for pixel-to-point conversion "
-            "(72 points per inch; default assumes 96 DPI)"
-        ),
-    )
-    parser.add_argument(
-        "--roi",
-        nargs=4,
-        type=int,
-        metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
-        help="Restrict processing to a half-open ROI in original-image coordinates",
-    )
+    parser.add_argument("--output", type=Path, help="Write JSON to this path (OCR mode)")
+    parser.add_argument("--visualization", type=Path, help="Save an annotated image (OCR mode)")
+    parser.add_argument("--output-dir", type=Path, default=OUTPUT_DIR,
+                        help="Output directory for OpenCV mode")
+    parser.add_argument("--dpi", type=float, default=DEFAULT_DPI)
+    parser.add_argument("--roi", nargs=4, type=int,
+                        metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
+                        help="Half-open ROI in original-image coordinates (OCR mode)")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+
+    if args.engine == "opencv":
+        if not np.isfinite(args.dpi) or args.dpi <= 0:
+            raise ValueError("--dpi must be a finite positive number")
+        out_dir = args.output_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stem = args.image.stem
+        labels_file = out_dir / f"{stem}_labels.csv"
+        json_path = out_dir / f"{stem}_measurements.json"
+        excel_path = out_dir / f"{stem}_measurements.xlsx"
+        reviewed_path = out_dir / REVIEWED_SUBDIR / f"{stem}_reviewed.png"
+
+        label_rows = read_labels(labels_file) if labels_file.exists() else []
+        result = run_pipeline(args.image, args.dpi, label_rows)
+        if not labels_file.exists():
+            write_label_template(result["regions"], labels_file)
+
+        json_path.write_text(
+            json.dumps(result, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        write_excel(result, excel_path)
+        save_reviewed(args.image, result, reviewed_path)
+        labelled = sum(1 for region in result["regions"] if region["text"])
+        print(f"Regions: {len(result['regions'])}  With text: {labelled}  "
+              f"Skipped: {len(result['skipped'])}")
+        print(f"Labels:   {labels_file}")
+        print(f"JSON:     {json_path}")
+        print(f"Excel:    {excel_path}")
+        print(f"Reviewed: {reviewed_path}")
+        report_colour(args.image, reviewed_path)
+        return 0
+
     if args.output is not None and args.output.resolve() == args.image.resolve():
         raise ValueError("JSON output must not overwrite the source image")
-    if (
-        args.visualization is not None
-        and args.visualization.resolve() == args.image.resolve()
-    ):
+    if args.visualization is not None and args.visualization.resolve() == args.image.resolve():
         raise ValueError("Visualization output must not overwrite the source image")
-    roi = (
-        (args.roi[0], args.roi[1], args.roi[2], args.roi[3])
-        if args.roi is not None
-        else None
-    )
+    if (args.output is not None and args.visualization is not None
+            and args.output.resolve() == args.visualization.resolve()):
+        raise ValueError("JSON output and visualization must use different paths")
+
+    roi = tuple(args.roi) if args.roi is not None else None
     result = measure_text_image(args.image, dpi=args.dpi, roi=roi)
     if args.visualization is not None:
         save_measurement_visualization(args.image, result, args.visualization)

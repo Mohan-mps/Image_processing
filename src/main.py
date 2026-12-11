@@ -824,10 +824,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Accepted for compatibility; Qwen is now the only recognizer.",
     )
-    parser.add_argument("--ollama-model", default="qwen3.5:9b")
+    parser.add_argument("--ollama-model", default="qwen3.5-9b-q6")
     parser.add_argument(
         "--ollama-url",
-        default="https://aisandbox.mpslimited.com/ollama",
+        default="http://192.168.60.69:8080/v1/chat/completions",
+        help="OpenAI-compatible chat completions endpoint.",
     )
     parser.add_argument(
         "--prompt-mode",

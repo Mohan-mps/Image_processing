@@ -248,8 +248,8 @@ def evaluate_prompt_modes(
     model_path: Path,
     output_path: Path,
     examples_manifest: Path | None = None,
-    ollama_url: str = "https://aisandbox.mpslimited.com/ollama",
-    model: str = "qwen3.5:9b",
+    ollama_url: str = "http://192.168.60.69:8080/v1/chat/completions",
+    model: str = "qwen3.5-9b-q6",
     device: str | None = None,
     crop_padding: float = 0.02,
     modes: tuple[str, ...] = _ALL_MODES,
@@ -381,9 +381,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--examples", type=Path, default=project_root / "dataset" / "few_shot_examples" / "examples.json")
     parser.add_argument(
         "--ollama-url",
-        default="https://aisandbox.mpslimited.com/ollama",
+        default="http://192.168.60.69:8080/v1/chat/completions",
+        help="OpenAI-compatible chat completions endpoint.",
     )
-    parser.add_argument("--ollama-model", default="qwen3.5:9b")
+    parser.add_argument("--ollama-model", default="qwen3.5-9b-q6")
     parser.add_argument("--ollama-temperature", type=float, default=0.0)
     parser.add_argument("--ollama-num-predict", type=int, default=512)
     parser.add_argument(
