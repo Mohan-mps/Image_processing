@@ -193,9 +193,499 @@ def _content_type(text: str) -> str:
     return "text"
 
 
+def _numeric_sequence_tokens(text: str) -> list[str]:
+    normalized = text.strip()
+    whitespace_tokens = normalized.split()
+    if whitespace_tokens and all(
+        _NUMERIC_TEXT.fullmatch(token) for token in whitespace_tokens
+    ):
+        return whitespace_tokens
+
+    signed_matches = re.findall(r"[+-]?\d+(?:[.,]\d*)?", normalized)
+    if (
+        len(signed_matches) > 1
+        and "".join(signed_matches) == normalized
+    ):
+        return signed_matches
+    return []
+
+
+def _is_plain_numeric_sequence(text: str) -> bool:
+    return bool(_numeric_sequence_tokens(text))
+
+
+def _expand_merged_numeric_components(
+    components: list[tuple[int, int, int, int, int]],
+    expected_count: int,
+) -> list[tuple[int, int, int, int, int]]:
+    """Split touching glyph components using the median glyph width."""
+    if len(components) >= expected_count:
+        return components
+
+    median_width = float(np.median([component[2] for component in components]))
+    if median_width <= 0:
+        return components
+
+    expanded = list(components)
+    missing = expected_count - len(expanded)
+    candidates = sorted(
+        (
+            component
+            for component in expanded
+            if component[2] > median_width * 1.5
+        ),
+        key=lambda component: component[2],
+        reverse=True,
+    )
+    for component in candidates:
+        if missing <= 0:
+            break
+        pieces = max(2, int(round(component[2] / median_width)))
+        pieces = min(pieces, missing + 1)
+        if pieces <= 1:
+            continue
+
+        expanded.remove(component)
+        component_x, component_y, component_width, component_height, area = component
+        for piece_index in range(pieces):
+            piece_left = round(
+                component_x + component_width * piece_index / pieces
+            )
+            piece_right = round(
+                component_x + component_width * (piece_index + 1) / pieces
+            )
+            expanded.append(
+                (
+                    piece_left,
+                    component_y,
+                    max(1, piece_right - piece_left),
+                    component_height,
+                    max(1, round(area / pieces)),
+                )
+            )
+        missing -= pieces - 1
+
+    return sorted(expanded, key=lambda component: (component[0], component[1]))
+
+
+def _numeric_sequence_boxes(
+    gray: np.ndarray,
+    bounds: tuple[int, int, int, int],
+    text: str,
+) -> list[tuple[str, int, int, int, int]]:
+    """Split a recognized numeric sequence into one box per number."""
+    tokens = _numeric_sequence_tokens(text)
+    if not tokens:
+        return []
+
+    left, top, right, bottom = bounds
+    crop = gray[top:bottom, left:right]
+    if crop.size == 0:
+        return []
+
+    border = np.concatenate((crop[0], crop[-1], crop[:, 0], crop[:, -1]))
+    background = float(np.median(border))
+    difference = np.abs(crop.astype(np.float32) - background).clip(0, 255).astype(np.uint8)
+    threshold, foreground = cv2.threshold(
+        difference,
+        0,
+        255,
+        cv2.THRESH_BINARY | cv2.THRESH_OTSU,
+    )
+    foreground[difference < max(8, threshold)] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        foreground,
+        connectivity=8,
+        ltype=cv2.CV_32S,
+    )
+
+    crop_height, crop_width = crop.shape[:2]
+    components: list[tuple[int, int, int, int, int]] = []
+    for label in range(1, count):
+        component_x, component_y, component_width, component_height, area = (
+            int(value) for value in stats[label]
+        )
+        if area < 2 or component_height < 2:
+            continue
+        if component_height > crop_height * 1.15 or component_width > crop_width * 0.95:
+            continue
+        if area > crop_width * crop_height * 0.75:
+            continue
+        components.append(
+            (component_x, component_y, component_width, component_height, area)
+        )
+
+    median_component_height = float(
+        np.median([component[3] for component in components])
+    )
+    median_component_width = float(
+        np.median([component[2] for component in components])
+    )
+    components = [
+        component
+        for component in components
+        if not (
+            component[3] < median_component_height * 0.35
+            and component[2] < median_component_width * 0.35
+        )
+    ]
+
+    expected_component_count = sum(len(token) for token in tokens)
+    components = _expand_merged_numeric_components(
+        components,
+        expected_component_count,
+    )
+    components.sort(key=lambda component: (component[0], component[1]))
+    if len(components) != expected_component_count:
+        return []
+
+    result: list[tuple[str, int, int, int, int]] = []
+    offset = 0
+    for token in tokens:
+        token_component_count = len(token)
+        token_components = components[
+            offset : offset + token_component_count
+        ]
+        offset += token_component_count
+        token_runs: list[list[tuple[int, int, int, int, int]]] = []
+        for component in token_components:
+            if not token_runs:
+                token_runs.append([component])
+                continue
+            previous = token_runs[-1][-1]
+            gap = component[0] - (previous[0] + previous[2])
+            normal_gaps = [
+                current[0] - (prior[0] + prior[2])
+                for prior, current in zip(token_components, token_components[1:])
+                if current[0] - (prior[0] + prior[2]) >= 0
+            ]
+            median_gap = float(np.median(normal_gaps)) if normal_gaps else 0.0
+            if gap > max(8, median_gap * 3):
+                token_runs.append([component])
+            else:
+                token_runs[-1].append(component)
+
+        run_offset = 0
+        for run in token_runs:
+            if len(token_runs) == 1:
+                run_text = token
+            else:
+                run_text = token[run_offset : run_offset + len(run)]
+                run_offset += len(run)
+            run_left = min(component[0] for component in run)
+            run_top = min(component[1] for component in run)
+            run_right = max(component[0] + component[2] for component in run)
+            run_bottom = max(component[1] + component[3] for component in run)
+            result.append(
+                (
+                    run_text,
+                    left + run_left,
+                    top + run_top,
+                    left + run_right,
+                    top + run_bottom,
+                )
+            )
+    return result
+
+
+def _split_numeric_sequence_region(
+    gray: np.ndarray,
+    region: TextRegion,
+) -> list[TextRegion]:
+    tokens = _numeric_sequence_tokens(region.text)
+    if tokens and tokens == [region.text.strip()] and region.text.strip().isdigit():
+        signed_region = _recover_leading_numeric_sign(gray, region)
+        if signed_region is not region:
+            region = signed_region
+            tokens = _numeric_sequence_tokens(region.text)
+
+    boxes = _numeric_sequence_boxes(
+        gray,
+        (
+            region.ocr_x,
+            region.ocr_y,
+            region.ocr_x + region.ocr_width,
+            region.ocr_y + region.ocr_height,
+        ),
+        region.text,
+    )
+    if not boxes:
+        return [region]
+
+    return [
+        TextRegion(
+            text=token,
+            content_type="number",
+            x=x0,
+            y=y0,
+            width=x1 - x0,
+            height=y1 - y0,
+            confidence=region.confidence,
+            ocr_x=x0,
+            ocr_y=y0,
+            ocr_width=x1 - x0,
+            ocr_height=y1 - y0,
+            detection_confidence=region.detection_confidence,
+            preprocessing=region.preprocessing,
+        )
+        for token, x0, y0, x1, y1 in boxes
+    ]
+
+
+def _recover_leading_numeric_sign(
+    gray: np.ndarray,
+    region: TextRegion,
+) -> TextRegion:
+    left, top, right, bottom = (
+        region.ocr_x,
+        region.ocr_y,
+        region.ocr_x + region.ocr_width,
+        region.ocr_y + region.ocr_height,
+    )
+    crop = gray[top:bottom, left:right]
+    if crop.size == 0:
+        return region
+
+    border = np.concatenate((crop[0], crop[-1], crop[:, 0], crop[:, -1]))
+    background = float(np.median(border))
+    difference = np.abs(crop.astype(np.float32) - background).clip(0, 255).astype(np.uint8)
+    threshold, foreground = cv2.threshold(
+        difference,
+        0,
+        255,
+        cv2.THRESH_BINARY | cv2.THRESH_OTSU,
+    )
+    foreground[difference < max(8, threshold)] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        foreground,
+        connectivity=8,
+        ltype=cv2.CV_32S,
+    )
+
+    crop_height, crop_width = crop.shape[:2]
+    components: list[tuple[int, int, int, int, int]] = []
+    for label in range(1, count):
+        component_x, component_y, component_width, component_height, area = (
+            int(value) for value in stats[label]
+        )
+        if area < 2 or component_height < 2:
+            continue
+        if component_height > crop_height * 1.15 or component_width > crop_width * 0.95:
+            continue
+        if area > crop_width * crop_height * 0.75:
+            continue
+        components.append(
+            (component_x, component_y, component_width, component_height, area)
+        )
+    components.sort(key=lambda component: (component[0], component[1]))
+
+    expected_count = len(region.text.strip())
+    if len(components) != expected_count + 1:
+        return region
+    median_height = float(np.median([component[3] for component in components]))
+    sign = next(
+        (
+            component
+            for component in components
+            if component[3] < median_height * 0.35
+        ),
+        None,
+    )
+    if sign is None or sign[0] > components[1][0]:
+        return region
+
+    return TextRegion(
+        text=f"-{region.text.strip()}",
+        content_type="number",
+        x=region.x,
+        y=region.y,
+        width=region.width,
+        height=region.height,
+        confidence=region.confidence,
+        ocr_x=region.ocr_x,
+        ocr_y=region.ocr_y,
+        ocr_width=region.ocr_width,
+        ocr_height=region.ocr_height,
+        detection_confidence=region.detection_confidence,
+        preprocessing=region.preprocessing,
+    )
+
+
+def _split_numeric_regions(
+    gray: np.ndarray,
+    region: TextRegion,
+) -> list[TextRegion]:
+    result: list[TextRegion] = []
+    for candidate in _split_numeric_sequence_region(gray, region):
+        result.extend(_split_numeric_exponent_region(gray, candidate))
+    return result
+
+
+def _exponent_text(text: str) -> str | None:
+    normalized = text.strip().replace(" ", "")
+    if normalized.startswith("10"):
+        exponent = normalized[2:]
+        exponent = exponent.removeprefix("^")
+        exponent = exponent.removeprefix("{").removesuffix("}")
+        if exponent and re.fullmatch(r"[+-]?\d+", exponent):
+            return exponent
+    return None
+
+
+def _split_numeric_exponent_region(
+    gray: np.ndarray,
+    region: TextRegion,
+) -> list[TextRegion]:
+    exponent_text = _exponent_text(region.text)
+    if exponent_text is None:
+        return [region]
+
+    left, top, right, bottom = (
+        region.ocr_x,
+        region.ocr_y,
+        region.ocr_x + region.ocr_width,
+        region.ocr_y + region.ocr_height,
+    )
+    crop = gray[top:bottom, left:right]
+    if crop.size == 0:
+        return [region]
+
+    border = np.concatenate((crop[0], crop[-1], crop[:, 0], crop[:, -1]))
+    background = float(np.median(border))
+    difference = np.abs(crop.astype(np.float32) - background).clip(0, 255).astype(np.uint8)
+    threshold, foreground = cv2.threshold(
+        difference,
+        0,
+        255,
+        cv2.THRESH_BINARY | cv2.THRESH_OTSU,
+    )
+    foreground[difference < max(8, threshold)] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        foreground,
+        connectivity=8,
+        ltype=cv2.CV_32S,
+    )
+
+    crop_height, crop_width = crop.shape[:2]
+    components: list[tuple[int, int, int, int, int]] = []
+    for label in range(1, count):
+        component_x, component_y, component_width, component_height, area = (
+            int(value) for value in stats[label]
+        )
+        if area < 2:
+            continue
+        if component_height > crop_height * 1.15 or component_width > crop_width * 0.95:
+            continue
+        if area > crop_width * crop_height * 0.75:
+            continue
+        components.append(
+            (component_x, component_y, component_width, component_height, area)
+        )
+    components.sort(key=lambda component: (component[0], component[1]))
+
+    main_height = float(np.median([component[3] for component in components]))
+    main_width = float(np.median([component[2] for component in components]))
+    components = [
+        component
+        for component in components
+        if not (
+            component[3] < main_height * 0.35
+            and component[2] > main_width * 1.5
+        )
+    ]
+    if len(components) < 3:
+        return [region]
+
+    main_components = [
+        component
+        for component in components
+        if component[3] >= main_height * 0.85
+    ]
+    if len(main_components) < 2:
+        return [region]
+    base_components = main_components[:2]
+    base_right = max(
+        component[0] + component[2] for component in base_components
+    )
+    exponent_components = [
+        component
+        for component in components
+        if component[0] >= base_right
+    ]
+    if len(exponent_components) < 1:
+        return [region]
+
+    base_top = min(component[1] for component in base_components)
+    base_height = max(component[3] for component in base_components)
+    exponent_top = min(component[1] for component in exponent_components)
+    exponent_height = max(component[3] for component in exponent_components)
+    is_superscript = (
+        exponent_top < base_top - 1
+        or exponent_height < base_height * 0.85
+    )
+    if not is_superscript:
+        return [region]
+
+    base_left = min(component[0] for component in base_components)
+    base_y0 = min(component[1] for component in base_components)
+    base_y1 = max(component[1] + component[3] for component in base_components)
+    exponent_left = min(component[0] for component in exponent_components)
+    exponent_right = max(
+        component[0] + component[2] for component in exponent_components
+    )
+    exponent_y0 = min(component[1] for component in exponent_components)
+    exponent_y1 = max(component[1] + component[3] for component in exponent_components)
+
+    base_box = (
+        left + base_left,
+        top + base_y0,
+        left + base_right,
+        top + base_y1,
+    )
+    exponent_box = (
+        left + exponent_left,
+        top + exponent_y0,
+        left + exponent_right,
+        top + exponent_y1,
+    )
+    return [
+        TextRegion(
+            text="10",
+            content_type="number",
+            x=base_box[0],
+            y=base_box[1],
+            width=base_box[2] - base_box[0],
+            height=base_box[3] - base_box[1],
+            confidence=region.confidence,
+            ocr_x=base_box[0],
+            ocr_y=base_box[1],
+            ocr_width=base_box[2] - base_box[0],
+            ocr_height=base_box[3] - base_box[1],
+            detection_confidence=region.detection_confidence,
+            preprocessing=region.preprocessing,
+        ),
+        TextRegion(
+            text=exponent_text,
+            content_type="number",
+            x=exponent_box[0],
+            y=exponent_box[1],
+            width=exponent_box[2] - exponent_box[0],
+            height=exponent_box[3] - exponent_box[1],
+            confidence=region.confidence,
+            ocr_x=exponent_box[0],
+            ocr_y=exponent_box[1],
+            ocr_width=exponent_box[2] - exponent_box[0],
+            ocr_height=exponent_box[3] - exponent_box[1],
+            detection_confidence=region.detection_confidence,
+            preprocessing=region.preprocessing,
+        ),
+    ]
+
+
 def _refine_box(
     gray: np.ndarray,
     bounds: tuple[int, int, int, int],
+    text: str | None = None,
 ) -> tuple[int, int, int, int]:
     left, top, right, bottom = bounds
     crop = gray[top:bottom, left:right]
@@ -211,7 +701,67 @@ def _refine_box(
         background_difference, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU
     )
     foreground[background_difference < max(8, otsu_threshold)] = 0
-    y_coordinates, x_coordinates = np.where(foreground != 0)
+
+    # Keep only glyph-sized connected components.  Otsu can otherwise return
+    # a grid line or a small patch of anti-aliased background, producing
+    # unusably thin boxes (for example, a numeric "300" label at 7 px high).
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        foreground,
+        connectivity=8,
+        ltype=cv2.CV_32S,
+    )
+    crop_height, crop_width = crop.shape[:2]
+    components: list[tuple[int, int, int, int, int, np.ndarray]] = []
+    for label in range(1, count):
+        component_x, component_y, component_width, component_height, component_area = (
+            int(value) for value in stats[label]
+        )
+        if component_area < 2:
+            continue
+        if component_height > crop_height * 1.15 or component_width > crop_width * 0.95:
+            continue
+        if component_area > crop_width * crop_height * 0.75:
+            continue
+        y_coordinates, x_coordinates = np.where(labels == label)
+        components.append(
+            (
+                component_x,
+                component_y,
+                component_width,
+                component_height,
+                component_area,
+                np.column_stack((x_coordinates, y_coordinates)),
+            )
+        )
+
+    if text and _is_plain_numeric_sequence(text) and components:
+        body_height = max(component[3] for component in components)
+        body = [
+            component
+            for component in components
+            if component[3] >= body_height * 0.5
+        ]
+        if body:
+            body_top = min(component[1] for component in body)
+            body_height = max(component[3] for component in body)
+            body_area = max(component[4] for component in body)
+            components = [
+                component
+                for component in components
+                if not (
+                    component[1] + component[3]
+                    <= body_top - max(1, round(body_height * 0.1))
+                    and component[3] < body_height * 0.25
+                    and component[4] < body_area * 0.15
+                )
+            ]
+
+    if not components:
+        y_coordinates, x_coordinates = np.where(foreground != 0)
+    else:
+        points = np.vstack([component[5] for component in components])
+        x_coordinates = points[:, 0]
+        y_coordinates = points[:, 1]
     if not len(x_coordinates):
         return bounds
 
@@ -239,6 +789,101 @@ def _intersection_over_smaller(
 
 def _normalized_region_text(text: str) -> str:
     return "".join(character.casefold() for character in text if character.isalnum())
+
+
+def split_numeric_axis_suffix(
+    axis_image: np.ndarray,
+    region: dict[str, Any],
+) -> dict[str, Any]:
+    """Remove a trailing label such as (b) from a numeric OCR region."""
+    text = str(region.get("text", "")).strip()
+    numeric_match = re.match(
+        r"^([+-]?(?:\d+(?:[.,]\d*)?|[.,]\d+))",
+        text,
+    )
+    if numeric_match is None:
+        return region
+
+    numeric_text = numeric_match.group(1)
+    suffix = text[numeric_match.end():].strip()
+    if not suffix:
+        return region
+
+    result = dict(region)
+    result["text"] = numeric_text
+    result["content_type"] = "number"
+
+    x = int(region["x"])
+    y = int(region["y"])
+    width = int(region["width"])
+    height = int(region["height"])
+    if axis_image.size == 0 or width < 1 or height < 1:
+        return result
+
+    image_height, image_width = axis_image.shape[:2]
+    left = max(0, x)
+    top = max(0, y)
+    right = min(image_width, x + width)
+    bottom = min(image_height, y + height)
+    if left >= right or top >= bottom:
+        return result
+
+    gray = axis_image[top:bottom, left:right]
+    if gray.ndim == 3:
+        gray = cv2.cvtColor(gray, cv2.COLOR_BGR2GRAY)
+
+    border = np.concatenate((gray[0], gray[-1], gray[:, 0], gray[:, -1]))
+    background = float(np.median(border))
+    difference = np.abs(gray.astype(np.float32) - background).clip(0, 255).astype(np.uint8)
+    threshold, foreground = cv2.threshold(
+        difference,
+        0,
+        255,
+        cv2.THRESH_BINARY | cv2.THRESH_OTSU,
+    )
+    foreground[difference < max(8, threshold)] = 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        foreground,
+        connectivity=8,
+        ltype=cv2.CV_32S,
+    )
+
+    components: list[tuple[int, int, int, int, int]] = []
+    crop_height, crop_width = gray.shape[:2]
+    for label in range(1, count):
+        component_x, component_y, component_width, component_height, area = (
+            int(value) for value in stats[label]
+        )
+        if area < 2:
+            continue
+        if component_height > crop_height * 1.15 or component_width > crop_width * 0.95:
+            continue
+        components.append(
+            (component_x, component_y, component_width, component_height, area)
+        )
+    components.sort(key=lambda component: component[0])
+
+    prefix_component_count = sum(character.isdigit() for character in numeric_text)
+    if len(components) >= prefix_component_count:
+        left_components = components[:prefix_component_count]
+        component_left = min(component[0] for component in left_components)
+        component_top = min(component[1] for component in left_components)
+        component_right = max(
+            component[0] + component[2] for component in left_components
+        )
+        component_bottom = max(
+            component[1] + component[3] for component in left_components
+        )
+        if component_right > component_left and component_bottom > component_top:
+            result["x"] = left + component_left
+            result["y"] = top + component_top
+            result["width"] = component_right - component_left
+            result["height"] = component_bottom - component_top
+            return result
+
+    prefix_ratio = len(numeric_text) / max(len(text), 1)
+    result["width"] = max(1, round(width * prefix_ratio))
+    return result
 
 
 def _enhance_contrast(gray: np.ndarray) -> np.ndarray:
@@ -423,11 +1068,10 @@ def detect_text_regions(
                 ):
                     continue
                 refined_left, refined_top, refined_right, refined_bottom = _refine_box(
-                    gray, ocr_bounds
+                    gray, ocr_bounds, text=text
                 )
                 value = text.strip()
-                regions.append(
-                    TextRegion(
+                region = TextRegion(
                         text=value,
                         content_type=_content_type(value),
                         x=refined_left,
@@ -441,8 +1085,8 @@ def detect_text_regions(
                         ocr_height=bottom - top,
                         detection_confidence=detection_confidence_value,
                         preprocessing=preprocessing,
-                    )
-                )
+                        )
+                regions.extend(_split_numeric_regions(gray, region))
                 preprocessing_detections += 1
                 total_detections += 1
                 detected_positions.add(ocr_bounds)
@@ -489,11 +1133,10 @@ def detect_text_regions(
             ):
                 continue
             refined_left, refined_top, refined_right, refined_bottom = _refine_box(
-                gray, bounds
+                gray, bounds, text=text
             )
             value = text.strip()
-            regions.append(
-                TextRegion(
+            region = TextRegion(
                     text=value,
                     content_type=_content_type(value),
                     x=refined_left,
@@ -507,8 +1150,8 @@ def detect_text_regions(
                     ocr_height=bottom - top,
                     detection_confidence=confidence_value,
                     preprocessing="clahe",
-                )
-            )
+                    )
+            regions.extend(_split_numeric_regions(gray, region))
 
     regions.sort(key=lambda region: (region.y, region.x, region.height, region.width))
     unique_regions: list[TextRegion] = []
