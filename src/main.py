@@ -15,6 +15,7 @@ import cv2
 from .axis_preprocessor import AxisPreprocessor
 from .chart_cropper import padded_box, save_chart_crop
 from .chart_detector import ChartDetector
+from .coordinate_mapping import save_coordinate_map
 from .image_classifier import ImageClassifier
 from .image_utils import crop_from_bounds, image_metadata_dpi
 from .non_chart_config import NonChartPipelineConfig, load_non_chart_config
@@ -29,6 +30,7 @@ from .object_measurement import (
     save_typographic_measurement_outputs,
     save_text_measurement_visualizations,
 )
+from .text_detection import split_numeric_axis_suffix
 from .plot_area_detector import PlotAreaDetector
 from .validator import evaluate_tick_values
 from .prompt_manager import PROMPT_MODES, PromptManager
@@ -392,6 +394,13 @@ def process_image(
     payload["typographic_visualization"] = str(
         typographic_visualization_path.resolve()
     )
+    coordinate_map_path, coordinates_path = save_coordinate_map(
+        image_path,
+        payload,
+        output_directory / "coordinate_maps",
+    )
+    payload["coordinate_map_png"] = str(coordinate_map_path.resolve())
+    payload["coordinates_csv"] = str(coordinates_path.resolve())
     stage_started = time.perf_counter()
     output_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
@@ -522,10 +531,29 @@ def _process_single_chart(
             y_in_crop = round(region["y"] / scale) + origin_y
             w_in_crop = max(1, round(region["width_px"] / scale))
             h_in_crop = max(1, round(region["original_height_px"] / scale))
-            result.append(
+            split_region = split_numeric_axis_suffix(
+                axis_image,
                 {
                     "text": region["text"],
                     "content_type": region["content_type"],
+                    "x": round(region["x"]),
+                    "y": round(region["y"]),
+                    "width": round(region["width_px"]),
+                    "height": round(region["original_height_px"]),
+                },
+            )
+            if split_region["text"] != region["text"]:
+                x_in_crop = round(int(split_region["x"]) / scale) + origin_x
+                y_in_crop = round(int(split_region["y"]) / scale) + origin_y
+                w_in_crop = max(1, round(int(split_region["width"]) / scale))
+                h_in_crop = max(1, round(int(split_region["height"]) / scale))
+            typographic_height = (
+                region.get("typographic") or {}
+            ).get("typographic_height_px")
+            result.append(
+                {
+                    "text": split_region["text"],
+                    "content_type": split_region["content_type"],
                     "confidence": region["recognition_confidence"],
                     "detection_confidence": region["detection_confidence"],
                     "preprocessing": region["preprocessing"],
@@ -535,6 +563,11 @@ def _process_single_chart(
                         "width": w_in_crop,
                         "height": h_in_crop,
                     },
+                    "text_height_px": (
+                        float(typographic_height) / scale
+                        if typographic_height is not None
+                        else float(region["original_height_px"]) / scale
+                    ),
                 }
             )
         return result

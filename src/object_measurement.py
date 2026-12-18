@@ -48,7 +48,7 @@ Morphology = Literal["none", "open", "close", "open_close"]
 Box = tuple[int, int, int, int]
 ObjectType = Literal["connected_component", "contour", "provided_region"]
 POINTS_PER_INCH = 72.0
-DEFAULT_DPI = 96.0
+DEFAULT_DPI = 300.0
 HEIGHT_ADJUSTMENT_PX = 2
 _TYPOGRAPHIC_TOKEN_DELIMITERS = frozenset("+-−–—±=×÷/%()[]{}")
 _TYPOGRAPHIC_DASH_DELIMITERS = frozenset("-−–—")
@@ -5055,6 +5055,7 @@ def save_semantic_measurement_visualization(
     *,
     source_path: str | Path | None = None,
     include_object_ids: bool = False,
+    include_labels: bool = True,
 ) -> Path:
     """Overlay original-coordinate semantic boxes without resizing the image."""
     if image.size == 0 or image.ndim not in (2, 3):
@@ -5092,6 +5093,8 @@ def save_semantic_measurement_visualization(
         content_type = measurement.get("content_type")
         color = colors.get(content_type, (80, 210, 80))
         cv2.rectangle(annotated, (x, y), (x + width - 1, y + height - 1), color, 1)
+        if not include_labels:
+            continue
 
         object_id = (
             f"{measurement.get('object_id')}: " if include_object_ids else ""
@@ -5155,6 +5158,46 @@ def save_semantic_measurement_visualization(
     return output
 
 
+def _deduplicate_measurements(
+    items: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep one exact box for each overlapping OCR proposal."""
+    candidates = sorted(
+        items,
+        key=lambda item: (
+            item["width"] * item["height"],
+            -float(item.get("detection_confidence") or item.get("confidence") or 0),
+            item["y"],
+            item["x"],
+        ),
+    )
+    unique: list[dict[str, Any]] = []
+    for candidate in candidates:
+        cx0, cy0 = candidate["x"], candidate["y"]
+        cx1, cy1 = cx0 + candidate["width"], cy0 + candidate["height"]
+        duplicate = False
+        for existing in unique:
+            ex0, ey0 = existing["x"], existing["y"]
+            ex1, ey1 = ex0 + existing["width"], ey0 + existing["height"]
+            overlap_x = max(0, min(cx1, ex1) - max(cx0, ex0))
+            overlap_y = max(0, min(cy1, ey1) - max(cy0, ey0))
+            intersection = overlap_x * overlap_y
+            candidate_area = candidate["width"] * candidate["height"]
+            existing_area = existing["width"] * existing["height"]
+            smaller_area = min(candidate_area, existing_area)
+            overlap_ratio = intersection / smaller_area if smaller_area else 0
+            text_match = (
+                str(candidate.get("text", "")).strip().casefold()
+                == str(existing.get("text", "")).strip().casefold()
+            )
+            if overlap_ratio >= 0.95 or (text_match and overlap_ratio >= 0.65):
+                duplicate = True
+                break
+        if not duplicate:
+            unique.append(candidate)
+    return sorted(unique, key=lambda item: (item["y"], item["x"]))
+
+
 def save_text_measurement_visualizations(
     image: np.ndarray,
     measurements: Sequence[dict[str, Any]],
@@ -5165,7 +5208,7 @@ def save_text_measurement_visualizations(
     include_object_ids: bool = False,
 ) -> tuple[Path, Path]:
     """Save OCR-proposal and refined-boundary views from the same measurements."""
-    ocr_measurements = [
+    ocr_measurements = _deduplicate_measurements([
         {
             **measurement,
             "x": measurement["ocr_bbox"]["x"],
@@ -5174,21 +5217,22 @@ def save_text_measurement_visualizations(
             "height": measurement["ocr_bbox"]["height"],
         }
         for measurement in measurements
-    ]
-    refined_measurements = [
+    ])
+    refined_measurements = _deduplicate_measurements([
         {
             **measurement,
             "height": measurement["original_height_px"],
             "label_height": measurement["adjusted_height_px"],
         }
         for measurement in measurements
-    ]
+    ])
     ocr_path = save_semantic_measurement_visualization(
         image,
         ocr_measurements,
         ocr_destination,
         source_path=source_path,
         include_object_ids=include_object_ids,
+        include_labels=False,
     )
     refined_path = save_semantic_measurement_visualization(
         image,
@@ -5196,6 +5240,7 @@ def save_text_measurement_visualizations(
         refined_destination,
         source_path=source_path,
         include_object_ids=include_object_ids,
+        include_labels=False,
     )
     return ocr_path, refined_path
 

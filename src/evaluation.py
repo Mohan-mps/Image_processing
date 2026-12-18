@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import numpy as np
 
 from .axis_preprocessor import AxisPreprocessor
 from .chart_cropper import padded_box
@@ -65,22 +66,31 @@ def _axis_metrics(samples: list[dict[str, Any]], axis: str) -> dict[str, Any]:
     matched = sum((Counter(expected_flat) & Counter(predicted_flat)).values())
     accuracy_denominator = max(len(expected_flat), len(predicted_flat))
     character_total = sum(len(value) for value in expected_flat)
-    character_errors = sum(
-        _edit_distance(expected, predicted)
-        for sample in samples
-        for expected, predicted in zip(
-            sample[f"{axis}_axis_tick"],
-            sample["prediction"][f"{axis}_axis_tick"],
+    character_errors = (
+        sum(
+            _edit_distance(expected, predicted)
+            for sample in samples
+            for expected, predicted in zip(
+                sample[f"{axis}_axis_tick"],
+                sample["prediction"][f"{axis}_axis_tick"],
+            )
         )
-    ) + sum(
-        len(value)
-        for sample in samples
-        for value in sample[f"{axis}_axis_tick"][len(sample["prediction"][f"{axis}_axis_tick"]) :]
-    ) + sum(
-        len(value)
-        for sample in samples
-        for value in sample["prediction"][f"{axis}_axis_tick"][len(sample[f"{axis}_axis_tick"]) :]
+        + sum(
+            len(value)
+            for sample in samples
+            for value in sample[f"{axis}_axis_tick"][
+                len(sample["prediction"][f"{axis}_axis_tick"]) :
+            ]
+        )
+        + sum(
+            len(value)
+            for sample in samples
+            for value in sample["prediction"][f"{axis}_axis_tick"][
+                len(sample[f"{axis}_axis_tick"]) :
+            ]
+        )
     )
+
     def type_accuracy(numeric: bool) -> dict[str, int | float]:
         expected_values: list[str] = []
         predicted_values: list[str] = []
@@ -113,15 +123,20 @@ def _axis_metrics(samples: list[dict[str, Any]], axis: str) -> dict[str, Any]:
         "chart_axis_exact_match_accuracy": exact / len(samples) if samples else 0.0,
         "chart_axis_exact_match_count": exact,
         "chart_axis_count": len(samples),
-        "tick_match_accuracy": matched / accuracy_denominator if accuracy_denominator else 0.0,
+        "tick_match_accuracy": matched / accuracy_denominator
+        if accuracy_denominator
+        else 0.0,
         "expected_tick_count": len(expected_flat),
         "predicted_tick_count": len(predicted_flat),
-        "character_error_rate": character_errors / character_total if character_total else 0.0,
+        "character_error_rate": character_errors / character_total
+        if character_total
+        else 0.0,
         "character_error_count": character_errors,
         "expected_character_count": character_total,
         "numerical_tick_accuracy": type_accuracy(True),
         "categorical_tick_accuracy": type_accuracy(False),
-        "uncertain_prediction_rate": uncertain / max(1, len(predicted_flat) + uncertain),
+        "uncertain_prediction_rate": uncertain
+        / max(1, len(predicted_flat) + uncertain),
         "uncertain_value_count": uncertain,
     }
 
@@ -169,8 +184,7 @@ def score_mode(samples: list[dict[str, Any]]) -> dict[str, Any]:
         x_metrics["character_error_count"] + y_metrics["character_error_count"]
     )
     expected_characters = (
-        x_metrics["expected_character_count"]
-        + y_metrics["expected_character_count"]
+        x_metrics["expected_character_count"] + y_metrics["expected_character_count"]
     )
     return {
         "x_axis": x_metrics,
@@ -187,7 +201,8 @@ def score_mode(samples: list[dict[str, Any]]) -> dict[str, Any]:
             "expected_count": categorical_expected,
             "predicted_count": categorical_predicted,
             "matched_count": categorical_matched,
-            "accuracy": categorical_matched / max(categorical_expected, categorical_predicted)
+            "accuracy": categorical_matched
+            / max(categorical_expected, categorical_predicted)
             if max(categorical_expected, categorical_predicted)
             else 0.0,
         },
@@ -203,15 +218,23 @@ def score_mode(samples: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _read_dataset(path: Path, images_directory: Path) -> list[dict[str, Any]]:
     payload = json.loads(path.read_text(encoding="utf-8"))
-    images = payload.get("images", [payload]) if isinstance(payload, dict) else None
+    if not isinstance(payload, dict):
+        raise TypeError("Evaluation JSON must contain an object")
+    images = payload.get("images", [payload])
     if not isinstance(images, list):
-        raise ValueError("Evaluation JSON must contain an image object or an images array")
+        raise TypeError("Evaluation JSON images value must be an array")
     records: list[dict[str, Any]] = []
     for image_entry in images:
-        if not isinstance(image_entry, dict) or not isinstance(image_entry.get("charts"), list):
+        if not isinstance(image_entry, dict):
+            raise TypeError("Each evaluation image must be an object")
+        if "charts" not in image_entry:
             raise ValueError("Each evaluation image must include a charts array")
+        if not isinstance(image_entry["charts"], list):
+            raise TypeError("Each evaluation image charts value must be an array")
         image_name = image_entry.get("image_name")
-        if not isinstance(image_name, str) or not image_name:
+        if not isinstance(image_name, str):
+            raise TypeError("Each evaluation image requires image_name to be a string")
+        if not image_name:
             raise ValueError("Each evaluation image requires image_name")
         image_path = Path(image_entry.get("image_path", image_name))
         if not image_path.is_absolute():
@@ -219,8 +242,18 @@ def _read_dataset(path: Path, images_directory: Path) -> list[dict[str, Any]]:
         if not image_path.is_file():
             raise FileNotFoundError(f"Evaluation image not found: {image_path}")
         for chart in image_entry["charts"]:
-            if not isinstance(chart, dict) or not isinstance(chart.get("chart_id"), int):
-                raise ValueError(f"Invalid chart entry for {image_name}")
+            if not isinstance(chart, dict):
+                raise TypeError(
+                    f"Invalid chart entry for {image_name}: chart must be an object"
+                )
+            if "chart_id" not in chart:
+                raise ValueError(
+                    f"Invalid chart entry for {image_name}: chart_id is required"
+                )
+            if not isinstance(chart["chart_id"], int):
+                raise TypeError(
+                    f"Invalid chart entry for {image_name}: chart_id must be an integer"
+                )
             record: dict[str, Any] = {
                 "image_name": image_name,
                 "image_path": image_path,
@@ -269,7 +302,9 @@ def evaluate_prompt_modes(
             unique_image_count,
             len(records),
         )
-    prompt_manager = prompt_manager or PromptManager(examples_manifest=examples_manifest)
+    prompt_manager = prompt_manager or PromptManager(
+        examples_manifest=examples_manifest
+    )
     for mode in modes:
         prompt_manager.validate_mode(mode)
     image_paths = list(dict.fromkeys(record["image_path"] for record in records))
@@ -283,9 +318,7 @@ def evaluate_prompt_modes(
         retries=4,  # Increased retries for evaluation
         retry_backoff=2.0,
     )
-    predictions: dict[str, list[dict[str, Any]]] = {
-        mode: [] for mode in modes
-    }
+    predictions: dict[str, list[dict[str, Any]]] = {mode: [] for mode in modes}
     chart_cache: dict[Path, tuple[np.ndarray, list[Any]]] = {}
     for image_path in image_paths:
         image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
@@ -377,8 +410,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=project_root / "models" / "best_chart_detect (5).pt",
     )
-    parser.add_argument("--output", type=Path, default=project_root / "output" / "vlm_prompt_evaluation.json")
-    parser.add_argument("--examples", type=Path, default=project_root / "dataset" / "few_shot_examples" / "examples.json")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=project_root / "output" / "vlm_prompt_evaluation.json",
+    )
+    parser.add_argument(
+        "--examples",
+        type=Path,
+        default=project_root / "dataset" / "few_shot_examples" / "examples.json",
+    )
     parser.add_argument(
         "--ollama-url",
         default="http://192.168.60.69:8080/v1/chat/completions",
@@ -395,12 +436,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--device", default=None)
     parser.add_argument("--crop-padding", type=float, default=0.02)
-    parser.add_argument("--modes", nargs="+", choices=PROMPT_MODES, default=list(_ALL_MODES))
+    parser.add_argument(
+        "--modes", nargs="+", choices=PROMPT_MODES, default=list(_ALL_MODES)
+    )
     return parser
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
+    )
     args = build_parser().parse_args()
     evaluate_prompt_modes(
         args.dataset,

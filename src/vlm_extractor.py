@@ -180,6 +180,19 @@ class VLMExtractor:
                         parse_int=str,
                         parse_float=str,
                     )
+                    usage = body.get("usage") or {}
+                    prompt_tokens = usage.get("prompt_tokens", "?")
+                    completion_tokens = usage.get("completion_tokens", "?")
+                    total_tokens = usage.get("total_tokens", "?")
+                    LOGGER.info(
+                        "VLM tokens — prompt: %s  completion: %s  total: %s  "
+                        "[task: %s, model: %s]",
+                        prompt_tokens,
+                        completion_tokens,
+                        total_tokens,
+                        result_description,
+                        self.model,
+                    )
                     return validator(parsed)
                 except (json.JSONDecodeError, ValueError, TypeError) as exc:
                     last_error = exc

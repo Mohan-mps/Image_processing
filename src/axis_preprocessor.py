@@ -49,8 +49,7 @@ class AxisPreprocessor:
             raise ValueError("Axis crop padding fractions cannot be negative")
         height, width = image.shape[:2]
         left, top, right, bottom = (
-            int(round(value))
-            for value in (plot.left, plot.top, plot.right, plot.bottom)
+            round(value) for value in (plot.left, plot.top, plot.right, plot.bottom)
         )
         x_pad = max(2, round(width * x_padding_fraction))
         y_pad = max(2, round(height * y_padding_fraction))
@@ -74,8 +73,12 @@ class AxisPreprocessor:
             min(width, left + y_tick_margin),
             min(height, bottom + y_pad),
         )
-        x_crop = self._enhance(image[x_bounds[1] : x_bounds[3], x_bounds[0] : x_bounds[2]])
-        y_crop = self._enhance(image[y_bounds[1] : y_bounds[3], y_bounds[0] : y_bounds[2]])
+        x_crop = self._enhance(
+            image[x_bounds[1] : x_bounds[3], x_bounds[0] : x_bounds[2]]
+        )
+        y_crop = self._enhance(
+            image[y_bounds[1] : y_bounds[3], y_bounds[0] : y_bounds[2]]
+        )
         if x_crop.size == 0 or y_crop.size == 0:
             raise ValueError("Plot bounds produced an empty axis crop")
         y_rotated = cv2.rotate(y_crop, cv2.ROTATE_90_CLOCKWISE)
@@ -87,9 +90,7 @@ class AxisPreprocessor:
         gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
         if self.denoise:
             gray = cv2.fastNlMeansDenoising(gray, None, 5, 7, 21)
-        clahe = cv2.createCLAHE(
-            clipLimit=self.clahe_clip_limit, tileGridSize=(8, 8)
-        )
+        clahe = cv2.createCLAHE(clipLimit=self.clahe_clip_limit, tileGridSize=(8, 8))
         enhanced = clahe.apply(gray)
         target_width = max(1, round(enhanced.shape[1] * self.scale))
         target_height = max(1, round(enhanced.shape[0] * self.scale))
